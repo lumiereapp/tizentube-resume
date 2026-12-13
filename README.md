@@ -7,9 +7,14 @@ On some Samsung TVs (seen on the 2019 Frame, Tizen 5), opening another app and g
 YouTube frozen or black until TizenBrew is force-restarted
 ([reisxd/TizenTube#117](https://github.com/reisxd/TizenTube/issues/117)).
 
-The fix detects the return to the app, checks whether video really plays, and if not:
-1. reloads the video through YouTube's own player at the same position, then
-2. if that fails, reloads the page and seeks back (at most once per 90 s).
+Cause (verified on the TV with remote DevTools): after another app is opened, Tizen breaks
+YouTube's `<video>` element for good. `play()` never settles, even after YouTube reloads the stream,
+while a newly created `<video>` plays fine. A page reload is no fix either, because TizenBrew only
+injects TizenTube through a debugger connection that is gone by then.
+
+The fix: when the app becomes visible again, it swaps YouTube's `<video>` for a fresh one inside
+YouTube's media-element wrapper (moving its event listeners), reloads the video through
+`PlayerService`, and seeks back to where you were.
 
 `dist/userScript.js` is the unmodified upstream build with `src/resumeRecovery.js` appended.
 `dist/service.js` is unchanged upstream.

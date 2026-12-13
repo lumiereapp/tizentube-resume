@@ -1,42 +1,36 @@
 /*
- * TizenTube Resume Recovery
+ * TizenTube Resume Recovery (v2)
  *
- * On Tizen (seen on 2019 Frame TVs, Tizen 5) the media pipeline is torn down
- * when another app is opened. YouTube's web player never notices, so after
- * returning the UI works but video stays frozen or black until the whole app
- * is force-restarted.
+ * Problem (verified on a 2019 Frame, Tizen 5, via remote DevTools):
+ * when another app is opened, Tizen detaches the media pipeline from YouTube's
+ * <video> element. After returning, that specific element is permanently
+ * broken: play() returns a promise that never settles, even after YouTube
+ * reloads the stream into it. A freshly created <video> element plays fine.
  *
- * This script:
- *  1. Detects a return from the background (visibilitychange, or a gap in
- *     timer ticks for when Tizen suspends the page without firing the event).
- *  2. Checks whether video actually plays (the one on screen, or the next one
- *     you open).
- *  3. If not, reloads the video through YouTube's own PlayerService at the
- *     same position (soft recovery).
- *  4. If that fails too, reloads the page and seeks back (hard recovery),
- *     which is the same as a force-restart but keeps your place.
+ * A page reload is not an option: TizenBrew injects TizenTube through a
+ * debugger connection that is gone by then, so a reload loses TizenTube.
+ *
+ * Fix: after returning to the app, replace YouTube's <video> element with a
+ * fresh one inside YouTube's own media-element wrapper (moving its event
+ * listeners over), then ask YouTube's PlayerService to reload the video and
+ * seek back to where you were.
  *
  * Written in ES5 so it runs on old Tizen browsers without a build step.
  */
 (function () {
     if (window.__ttResumeRecovery) return;
-    window.__ttResumeRecovery = true;
+    window.__ttResumeRecovery = 2;
 
     var TAG = '[TT-Resume]';
     var TICK_MS = 1000;
-    var SUSPEND_GAP_MS = 4000;      // timer gap that means "we were suspended"
-    var MIN_HIDDEN_MS = 1500;       // ignore very short visibility flickers
-    var ARM_WINDOW_MS = 30 * 60 * 1000; // keep checking new videos for 30 min after resume
-    var HARD_RELOAD_COOLDOWN_MS = 90 * 1000;
-    var PENDING_KEY = 'tt-resume-pending';
-    var LAST_RELOAD_KEY = 'tt-resume-last-reload';
+    var SUSPEND_GAP_MS = 4000;   // timer gap that means "we were suspended"
+    var MIN_HIDDEN_MS = 1000;    // ignore very short visibility flickers
+    var SETTLE_MS = 1500;        // let YouTube run its own resume logic first
 
     var lastTick = Date.now();
     var hiddenAt = 0;
     var lastSnapshot = null;
-    var armedUntil = 0;
-    var checking = false;
-    var verifiedKey = null;
+    var busy = false;
 
     function log() {
         try {
@@ -56,7 +50,7 @@
             document.body.appendChild(el);
             setTimeout(function () {
                 if (el.parentNode) el.parentNode.removeChild(el);
-            }, 3500);
+            }, 3000);
         } catch (e) { /* ignore */ }
     }
 
@@ -65,10 +59,11 @@
             var yttv = window._yttv;
             if (!yttv) return null;
             for (var k in yttv) {
-                if (!Object.prototype.hasOwnProperty.call(yttv, k)) continue;
                 var v = yttv[k];
                 if (v && v.mappings && typeof v.mappings.get === 'function') {
                     var ps = v.mappings.get('PlayerService');
+                    // Newer YouTube TV builds wrap it as { type: 'mapping', value: instance }.
+                    if (ps && ps.value && typeof ps.value === 'object') ps = ps.value;
                     if (ps) return ps;
                 }
             }
@@ -81,131 +76,164 @@
     }
 
     function getVideo() {
-        return document.querySelector('video');
-    }
-
-    function currentVideoId() {
-        var ps = getPlayerService();
-        var cfg = ps && ps.loadedPlaybackConfig;
-        if (cfg && cfg.watchEndpoint && cfg.watchEndpoint.videoId) return cfg.watchEndpoint.videoId;
-        var m = /[?&]v=([^&]+)/.exec(location.hash);
-        return m ? decodeURIComponent(m[1]) : null;
+        return document.querySelector('video.html5-main-video') || document.querySelector('video');
     }
 
     function takeSnapshot() {
         var v = getVideo();
         return {
             watching: isWatchPage() && !!v,
-            videoId: currentVideoId(),
-            time: v ? Math.floor(v.currentTime || 0) : 0,
+            time: v ? (v.currentTime || 0) : 0,
             paused: v ? !!v.paused : true
         };
     }
 
-    // Plays the video briefly and reports whether time actually advances.
-    function probePlayback(done) {
-        var v = getVideo();
-        if (!v) return done(false);
-        var wasPaused = v.paused;
-        var t0 = v.currentTime;
-        try {
-            var p = v.play();
-            if (p && typeof p.catch === 'function') p.catch(function () { /* ignore */ });
-        } catch (e) { /* ignore */ }
-        setTimeout(function () {
-            var v2 = getVideo();
-            var ok = !!v2 && v2 === v && v2.readyState >= 2 && (v2.currentTime - t0) > 0.3;
-            if (ok && wasPaused && lastSnapshot && lastSnapshot.paused) {
-                try { v2.pause(); } catch (e) { /* ignore */ }
+    // Find every object reachable from window._yttv that holds a reference to `el`.
+    function findReferences(el) {
+        var seen = [];
+        var queue = [];
+        var refs = [];
+        var yttv = window._yttv || {};
+        for (var k in yttv) queue.push([yttv[k], 0]);
+        var visited = 0;
+        var hasSet = typeof Set === 'function';
+        var seenSet = hasSet ? new Set() : null;
+        function isSeen(o) { return hasSet ? seenSet.has(o) : seen.indexOf(o) !== -1; }
+        function markSeen(o) { if (hasSet) seenSet.add(o); else seen.push(o); }
+
+        while (queue.length && visited < 80000) {
+            var item = queue.shift();
+            var o = item[0];
+            var depth = item[1];
+            visited++;
+            if (!o || (typeof o !== 'object' && typeof o !== 'function')) continue;
+            if (isSeen(o) || (typeof Node !== 'undefined' && o instanceof Node)) continue;
+            markSeen(o);
+            var keys;
+            try { keys = Object.getOwnPropertyNames(o); } catch (e) { continue; }
+            for (var i = 0; i < keys.length; i++) {
+                var val;
+                try { val = o[keys[i]]; } catch (e) { continue; }
+                if (val === el) {
+                    refs.push({ obj: o, key: keys[i] });
+                } else if (depth < 9 && val && (typeof val === 'object' || typeof val === 'function') && !isSeen(val)) {
+                    queue.push([val, depth + 1]);
+                }
             }
-            done(ok);
-        }, 3000);
+        }
+        log('scanned ' + visited + ' objects, ' + refs.length + ' references');
+        return refs;
     }
 
-    function softRecover(snap, done) {
-        var ps = getPlayerService();
-        var cfg = ps && ps.loadedPlaybackConfig;
-        if (!ps || !cfg || !cfg.watchEndpoint || typeof ps.loadVideo !== 'function') {
-            log('soft recovery unavailable');
-            return done(false);
+    // Replace YouTube's broken <video> with a fresh one, keeping its listeners.
+    function swapVideoElement() {
+        var old = getVideo();
+        if (!old || !old.parentNode) return false;
+        var refs = findReferences(old);
+        var wrappers = [];
+        for (var i = 0; i < refs.length; i++) {
+            if (typeof refs[i].obj.listener === 'function') wrappers.push(refs[i].obj);
         }
-        log('soft recovery: reloading video', cfg.watchEndpoint.videoId, 'at', snap.time);
-        toast('TizenTube: restarting player…');
-        try {
-            cfg.watchEndpoint.startTimeSeconds = snap.time;
-            ps.loadVideo(cfg);
-        } catch (e) {
-            log('soft recovery threw', e);
-            return done(false);
+        if (!wrappers.length) {
+            log('media element wrapper not found; cannot swap');
+            return false;
         }
-        setTimeout(function () { probePlayback(done); }, 3000);
+
+        var fresh = document.createElement('video');
+        for (var a = 0; a < old.attributes.length; a++) {
+            var attr = old.attributes[a];
+            if (attr.name !== 'src') fresh.setAttribute(attr.name, attr.value);
+        }
+
+        // Move the wrapper's event listeners (stored as {eventName: listener}).
+        for (var w = 0; w < wrappers.length; w++) {
+            var wrapper = wrappers[w];
+            for (var key in wrapper) {
+                var map = wrapper[key];
+                if (!map || typeof map !== 'object' || Object.prototype.toString.call(map) !== '[object Object]') continue;
+                var events = Object.keys(map);
+                if (!events.length) continue;
+                var allListener = true;
+                for (var e = 0; e < events.length; e++) {
+                    if (map[events[e]] !== wrapper.listener) { allListener = false; break; }
+                }
+                if (!allListener) continue;
+                for (var e2 = 0; e2 < events.length; e2++) {
+                    try { old.removeEventListener(events[e2], wrapper.listener); } catch (x) { /* ignore */ }
+                    fresh.addEventListener(events[e2], wrapper.listener);
+                }
+                log('moved ' + events.length + ' listeners');
+            }
+        }
+
+        try { old.pause(); } catch (x) { /* ignore */ }
+        old.parentNode.replaceChild(fresh, old);
+        for (var r = 0; r < refs.length; r++) {
+            try { refs[r].obj[refs[r].key] = fresh; } catch (x) { /* ignore */ }
+        }
+        try { old.removeAttribute('src'); old.load(); } catch (x) { /* ignore */ }
+        log('video element replaced');
+        return true;
     }
 
-    function hardRecover(snap) {
-        var last = 0;
-        try { last = parseInt(sessionStorage.getItem(LAST_RELOAD_KEY) || '0', 10); } catch (e) { /* ignore */ }
-        if (Date.now() - last < HARD_RELOAD_COOLDOWN_MS) {
-            log('hard recovery skipped (cooldown)');
-            toast('TizenTube: could not restart video — please relaunch');
+    function seekWhenReady(time, keepPaused) {
+        var tries = 0;
+        var iv = setInterval(function () {
+            tries++;
+            var v = getVideo();
+            if (v && v.readyState >= 1 && v.duration > 0) {
+                clearInterval(iv);
+                if (time > 3 && Math.abs(v.currentTime - time) > 3 && time < v.duration - 2) {
+                    try { v.currentTime = time; } catch (e) { /* ignore */ }
+                }
+                if (keepPaused) {
+                    try { v.pause(); } catch (e) { /* ignore */ }
+                } else if (v.paused) {
+                    try { var p = v.play(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
+                }
+            } else if (tries > 40) {
+                clearInterval(iv);
+            }
+        }, 250);
+    }
+
+    function recover(snap) {
+        if (busy) return;
+        busy = true;
+        setTimeout(function () { busy = false; }, 8000);
+
+        var swapped = swapVideoElement();
+        if (!swapped) return;
+
+        if (!snap || !snap.watching || !isWatchPage()) {
+            // Not watching anything: the fresh element is ready for the next video.
+            log('element replaced while browsing');
             return;
         }
-        log('hard recovery: reloading page');
-        toast('TizenTube: reloading…');
-        try {
-            sessionStorage.setItem(LAST_RELOAD_KEY, String(Date.now()));
-            if (snap.videoId) {
-                sessionStorage.setItem(PENDING_KEY, JSON.stringify({ videoId: snap.videoId, time: snap.time }));
-            }
-        } catch (e) { /* ignore */ }
-        var base = location.href.split('#')[0];
-        var target = snap.videoId
-            ? base + '#/watch?v=' + encodeURIComponent(snap.videoId) + '&t=' + snap.time + 's'
-            : base;
-        setTimeout(function () {
-            location.replace(target);
-            setTimeout(function () { location.reload(); }, 200);
-        }, 800);
-    }
 
-    function checkAndRecover(reason) {
-        if (checking) return;
-        if (!isWatchPage() || !getVideo()) return;
-        var snap = takeSnapshot();
-        // Use the pre-suspend position if it is the same video.
-        if (lastSnapshot && lastSnapshot.videoId === snap.videoId && lastSnapshot.time > snap.time) {
-            snap.time = lastSnapshot.time;
-        }
-        var key = snap.videoId + '@' + armedUntil;
-        if (verifiedKey === key) return;
-        checking = true;
-        log('checking playback (' + reason + ')', snap.videoId);
-        probePlayback(function (ok) {
-            if (ok) {
-                log('playback healthy');
-                verifiedKey = key;
-                armedUntil = 0;
-                checking = false;
+        var ps = getPlayerService();
+        try {
+            if (ps && typeof ps.reloadVideo === 'function') {
+                ps.reloadVideo();
+            } else if (ps && typeof ps.loadVideo === 'function' && ps.loadedPlaybackConfig) {
+                ps.loadVideo(ps.loadedPlaybackConfig);
+            } else {
+                log('PlayerService not available');
                 return;
             }
-            softRecover(snap, function (ok2) {
-                checking = false;
-                if (ok2) {
-                    log('soft recovery worked');
-                    toast('TizenTube: playback restored');
-                    verifiedKey = key;
-                    armedUntil = 0;
-                } else {
-                    hardRecover(snap);
-                }
-            });
-        });
+        } catch (e) {
+            log('reload threw', e);
+            return;
+        }
+        toast('TizenTube: playback restored');
+        seekWhenReady(snap.time, snap.paused);
     }
 
     function onResume(source, awayMs) {
         log('resumed via ' + source + ' after ' + Math.round(awayMs / 1000) + 's');
-        armedUntil = Date.now() + ARM_WINDOW_MS;
-        verifiedKey = null;
-        setTimeout(function () { checkAndRecover('resume'); }, 1500);
+        var snap = lastSnapshot;
+        lastSnapshot = null;
+        setTimeout(function () { recover(snap); }, SETTLE_MS);
     }
 
     document.addEventListener('visibilitychange', function () {
@@ -224,45 +252,17 @@
         var now = Date.now();
         var gap = now - lastTick;
         lastTick = now;
-        if (document.hidden) return;
-        if (gap > SUSPEND_GAP_MS && !hiddenAt) {
+        if (document.hidden || hiddenAt) return;
+        if (gap > SUSPEND_GAP_MS) {
             onResume('timer-gap', gap);
             return;
         }
         var snap = takeSnapshot();
-        if (snap.watching) lastSnapshot = snap;
+        if (snap.watching && snap.time > 0) lastSnapshot = snap;
+        else if (!isWatchPage()) lastSnapshot = null;
     }, TICK_MS);
 
-    // After a resume, also check the next video you open (it may show black).
-    window.addEventListener('hashchange', function () {
-        if (armedUntil && Date.now() < armedUntil && isWatchPage()) {
-            setTimeout(function () { checkAndRecover('new video after resume'); }, 4000);
-        }
-    });
+    window.__ttResumeRecover = function () { recover(takeSnapshot()); };
 
-    // After a hard reload, seek back to where you were.
-    (function restorePending() {
-        var pending = null;
-        try {
-            pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null');
-            sessionStorage.removeItem(PENDING_KEY);
-        } catch (e) { /* ignore */ }
-        if (!pending || !pending.time) return;
-        var tries = 0;
-        var iv = setInterval(function () {
-            tries++;
-            var v = getVideo();
-            if (v && v.readyState >= 1 && currentVideoId() === pending.videoId) {
-                if (Math.abs(v.currentTime - pending.time) > 5) {
-                    try { v.currentTime = pending.time; } catch (e) { /* ignore */ }
-                }
-                log('restored position', pending.time);
-                clearInterval(iv);
-            } else if (tries > 60) {
-                clearInterval(iv);
-            }
-        }, 1000);
-    })();
-
-    log('loaded');
+    log('loaded (v2)');
 })();
