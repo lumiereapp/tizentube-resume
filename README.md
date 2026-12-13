@@ -16,7 +16,7 @@ The fix: when the app becomes visible again, it swaps YouTube's `<video>` for a 
 YouTube's media-element wrapper (moving its event listeners), reloads the video through
 `PlayerService`, and seeks back to where you were.
 
-`dist/userScript.js` is the unmodified upstream build with `src/resumeRecovery.js` appended.
+`dist/userScript-<version>.js` (versioned name, to avoid stale CDN copies) is the unmodified upstream build with `src/resumeRecovery.js` appended.
 `dist/service.js` is unchanged upstream.
 
 ## Install in TizenBrew
