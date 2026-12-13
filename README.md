@@ -20,4 +20,6 @@ YouTube's media-element wrapper (moving its event listeners), reloads the video 
 `dist/service.js` is unchanged upstream.
 
 ## Install in TizenBrew
-Module manager → add module → `gh/lumiereapp/tizentube-resume`, then launch it instead of the regular TizenTube.
+Module manager → add module → `gh/lumiereapp/tizentube-resume@1.15.2-resume.2`, then launch it instead of the regular TizenTube.
+
+Always use a pinned version (`@<tag>`): jsDelivr can serve a stale copy of an unpinned GitHub URL for up to 12 hours.
