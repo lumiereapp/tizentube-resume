@@ -16,10 +16,22 @@ The fix: when the app becomes visible again, it swaps YouTube's `<video>` for a 
 YouTube's media-element wrapper (moving its event listeners), reloads the video through
 `PlayerService`, and seeks back to where you were.
 
-`dist/userScript-<version>.js` (versioned name, to avoid stale CDN copies) is the unmodified upstream build with `src/resumeRecovery.js` appended.
-`dist/service.js` is unchanged upstream.
+## Fix 2: TizenTube sometimes not loading
+
+TizenBrew's launcher tells its service to inject the module and navigates to YouTube at the same
+moment, without waiting. When the page wins that race (or after any reload), TizenTube is never
+injected and YouTube shows ads. [`src/injectWatchdog.js`](src/injectWatchdog.js) runs in this module's
+service (set it as the autolaunch service), finds the app's DevTools endpoint on the TV, and injects
+TizenTube when the YouTube page doesn't have it. The bundle is wrapped in a `window.__ttBundle` guard,
+so a late injection by TizenBrew itself is skipped.
+
+## Build
+
+`./build.sh <unpacked @foxreis/tizentube package> <tag>` writes versioned `dist/` files (to avoid
+stale CDN copies): the upstream userscript wrapped in the guard with `src/resumeRecovery.js` appended,
+and the upstream service with `src/injectWatchdog.js` appended.
 
 ## Install in TizenBrew
-Module manager → add module → `gh/lumiereapp/tizentube-resume@1.15.2-resume.2`, then launch it instead of the regular TizenTube.
+Module manager → add module → `gh/lumiereapp/tizentube-resume@1.15.2-resume.3`, then launch it instead of the regular TizenTube.
 
 Always use a pinned version (`@<tag>`): jsDelivr can serve a stale copy of an unpinned GitHub URL for up to 12 hours.

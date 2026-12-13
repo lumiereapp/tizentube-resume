@@ -1,13 +1,13 @@
 {
   "name": "tizentube-resume",
   "appName": "TizenTube (Resume Fix)",
-  "version": "1.15.2-resume.2",
-  "description": "TizenTube 1.15.2 plus a fix that restores playback after switching to another app and back.",
+  "version": "1.15.2-resume.3",
+  "description": "TizenTube plus fixes for frozen playback after switching apps and for TizenTube sometimes not loading.",
   "packageType": "mods",
   "websiteURL": "https://youtube.com/tv?additionalDataUrl=http%3A%2F%2Flocalhost%3A8085%2Fdial%2Fapps%2FYouTube",
-  "main": "dist/userScript-resume.2.js",
+  "main": "dist/userScript-resume.3.js",
   "author": "Reis Can",
-  "serviceFile": "dist/service.js",
+  "serviceFile": "dist/service-resume.3.js",
   "keys": [
     "MediaPlayPause",
     "MediaPlay",
