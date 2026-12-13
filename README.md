@@ -32,6 +32,6 @@ stale CDN copies): the upstream userscript wrapped in the guard with `src/resume
 and the upstream service with `src/injectWatchdog.js` appended.
 
 ## Install in TizenBrew
-Module manager → add module → `gh/lumiereapp/tizentube-resume@1.15.2-resume.3`, then launch it instead of the regular TizenTube.
+Module manager → add module → `gh/lumiereapp/tizentube-resume@1.15.2-resume.4`, then launch it instead of the regular TizenTube.
 
 Always use a pinned version (`@<tag>`): jsDelivr can serve a stale copy of an unpinned GitHub URL for up to 12 hours.

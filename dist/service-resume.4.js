@@ -50503,7 +50503,7 @@ module.exports = service;
     var os = require('os');
     var crypto = require('crypto');
 
-    var BUNDLE_URL = 'https://cdn.jsdelivr.net/gh/lumiereapp/tizentube-resume@1.15.2-resume.3/dist/userScript-resume.3.js';
+    var BUNDLE_URL = 'https://cdn.jsdelivr.net/gh/lumiereapp/tizentube-resume@1.15.2-resume.4/dist/userScript-resume.4.js';
     var CHECK_MS = 2500;
     var MISSES_BEFORE_INJECT = 2;      // ~5 s grace for TizenBrew's own injection
     var SKIP_PORTS = [8001, 8002, 8080, 8081, 8085, 9197, 9119, 26101];

@@ -1,5 +1,5 @@
 /*
- * TizenTube Resume Recovery (v2)
+ * TizenTube Resume Recovery (v3)
  *
  * Problem (verified on a 2019 Frame, Tizen 5, via remote DevTools):
  * when another app is opened, Tizen detaches the media pipeline from YouTube's
@@ -19,7 +19,7 @@
  */
 (function () {
     if (window.__ttResumeRecovery) return;
-    window.__ttResumeRecovery = 2;
+    window.__ttResumeRecovery = 3;
 
     var TAG = '[TT-Resume]';
     var TICK_MS = 1000;
@@ -176,25 +176,63 @@
         return true;
     }
 
-    function seekWhenReady(time, keepPaused) {
-        var tries = 0;
+    var ENFORCE_MS = 12000;     // keep the restored state while YouTube runs its own resume logic
+    var MAX_SEEKS = 4;
+    // The TV decoder only seeks to keyframes (a few seconds apart), so a seek can
+    // land up to ~5 s early. Only correct jumps bigger than that.
+    var SEEK_TOLERANCE_S = 6;
+    var enforcing = null;
+
+    function psCall(name, arg) {
+        var ps = getPlayerService();
+        if (ps && typeof ps[name] === 'function') {
+            try { ps[name](arg); return true; } catch (e) { /* fall through */ }
+        }
+        return false;
+    }
+
+    // YouTube runs its own resume (reload at its last synced position, its own
+    // play/pause choice) at about the same time as we do, in either order. So
+    // instead of a one-shot seek, hold position and paused state for a while,
+    // and stop as soon as the user presses a key.
+    function enforceState(time, keepPaused) {
+        if (enforcing) enforcing.stop();
+        var until = Date.now() + ENFORCE_MS;
+        var seeks = 0;
+        var stopped = false;
+        function onKey() { log('user input, stop restoring'); stop(); }
+        function stop() {
+            if (stopped) return;
+            stopped = true;
+            clearInterval(iv);
+            document.removeEventListener('keydown', onKey, true);
+            enforcing = null;
+        }
+        document.addEventListener('keydown', onKey, true);
         var iv = setInterval(function () {
-            tries++;
+            if (Date.now() > until) return stop();
             var v = getVideo();
-            if (v && v.readyState >= 1 && v.duration > 0) {
-                clearInterval(iv);
-                if (time > 3 && Math.abs(v.currentTime - time) > 3 && time < v.duration - 2) {
+            if (!v || v.readyState < 1 || !(v.duration > 0) || v.seeking) return;
+            if (time > 3 && time < v.duration - 2 && Math.abs(v.currentTime - time) > SEEK_TOLERANCE_S && seeks < MAX_SEEKS) {
+                seeks++;
+                log('restoring position ' + Math.round(time) + 's (was ' + Math.round(v.currentTime) + 's)');
+                if (!psCall('seekTo', time)) {
                     try { v.currentTime = time; } catch (e) { /* ignore */ }
                 }
-                if (keepPaused) {
+                return;
+            }
+            if (keepPaused && !v.paused) {
+                log('restoring paused state');
+                if (!psCall('pause')) {
                     try { v.pause(); } catch (e) { /* ignore */ }
-                } else if (v.paused) {
+                }
+            } else if (!keepPaused && v.paused && v.readyState >= 3) {
+                if (!psCall('play')) {
                     try { var p = v.play(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
                 }
-            } else if (tries > 40) {
-                clearInterval(iv);
             }
-        }, 250);
+        }, 300);
+        enforcing = { stop: stop };
     }
 
     function recover(snap) {
@@ -226,7 +264,7 @@
             return;
         }
         toast('TizenTube: playback restored');
-        seekWhenReady(snap.time, snap.paused);
+        enforceState(snap.time, snap.paused);
     }
 
     function onResume(source, awayMs) {
@@ -264,5 +302,5 @@
 
     window.__ttResumeRecover = function () { recover(takeSnapshot()); };
 
-    log('loaded (v2)');
+    log('loaded (v3)');
 })();
